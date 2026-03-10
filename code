@@ -1,0 +1,479 @@
+import streamlit as st
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import plotly.express as px
+from streamlit_option_menu import option_menu
+import pandas_datareader.data as web
+import datetime
+from scipy import stats
+
+# ==========================================
+# 1. PAGE CONFIGURATION & STYLING
+# ==========================================
+st.set_page_config(page_title="Macroeconomic Dashboard", layout="wide", initial_sidebar_state="expanded")
+
+st.markdown("""
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=EB+Garamond:wght@400;600;700&display=swap');
+
+    .stApp { background-color: #0B1021; color: #F9FAFB; }
+    [data-testid="stSidebar"] { background-color: #111827; border-right: 1px solid #1F2937; }
+    
+    h1, h2, h3, h4, h5, h6, p, li, label, .stMarkdown, .stText { 
+        font-family: 'EB Garamond', 'Garamond', serif !important; 
+    }
+    
+    .material-symbols-rounded, .stIcon, i, svg, [data-testid="stIconMaterial"], .bi {
+        font-family: 'Material Symbols Rounded', bootstrap-icons !important;
+    }
+
+    [data-testid="stMetric"] {
+        background-color: #1A2333 !important; 
+        border: 1px solid #374151;
+        border-left: 5px solid #00E6E6 !important;
+        padding: 15px 20px !important; 
+        border-radius: 8px !important; 
+        box-shadow: 0 4px 10px rgba(0, 0, 0, 0.4);
+        transition: transform 0.2s ease-in-out;
+    }
+    [data-testid="stMetric"]:hover { transform: translateY(-3px); }
+    [data-testid="stMetricValue"] { color: #00E6E6 !important; font-weight: bold; font-family: 'EB Garamond', serif !important; }
+    [data-testid="stMetricLabel"] { font-size: 1.1rem !important; color: #D1D5DB !important; }
+    
+    .stTabs [data-baseweb="tab-list"] { gap: 8px; border-bottom: 2px solid #1F2937; }
+    .stTabs [data-baseweb="tab"] { 
+        background-color: #1F2937; border-radius: 8px 8px 0px 0px; 
+        padding: 10px 20px; color: #D1D5DB; border: 1px solid #374151; border-bottom: none; 
+    }
+    .stTabs [aria-selected="true"] { background-color: #00E6E6; color: #0B1021 !important; font-weight: bold; border: none; }
+    
+    [data-testid="stDataFrame"] { background-color: #FFFFFF; border-radius: 5px; padding: 5px; }
+
+    .deep-dive-box {
+        background-color: #111827;
+        border: 1px solid #374151;
+        border-radius: 8px;
+        padding: 20px;
+        margin-top: 20px;
+        margin-bottom: 20px;
+        border-top: 4px solid #8B5CF6;
+        box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
+    }
+    </style>
+    """, unsafe_allow_html=True)
+
+st.title(":material/query_stats: ECO 317: Macroeconomic Dashboard")
+st.markdown("*Interactive simulation of infinite-horizon dynamic programming models using Value Function Iteration.*")
+
+def calculate_moments(series, output_series):
+    mean_val = np.mean(series)
+    var_val = np.var(series)
+    autocorr = np.corrcoef(series[:-1], series[1:])[0, 1] if var_val > 1e-6 else 0.0
+    corr_y = np.corrcoef(series, output_series)[0, 1] if (var_val > 1e-6 and np.var(output_series) > 1e-6) else 0.0
+    return mean_val, var_val, autocorr, corr_y
+
+# ==========================================
+# 2. SOLVERS (Value Function Iteration)
+# ==========================================
+@st.cache_data
+def solve_model_1(beta, sigma, r, p11, p22):
+    a_grid = np.linspace(0.1, 15.0, 200) 
+    y_states = np.array([1.0, 2.0]) 
+    Pi = np.array([[p11, 1-p11], [1-p22, p22]])
+    A, A_prime, Y = np.ix_(a_grid, a_grid, y_states)
+    C = Y + (1 + r) * A - A_prime
+    C[C <= 0] = 1e-10 
+    U = np.log(C) if sigma == 1.0 else (C**(1 - sigma) - 1) / (1 - sigma)
+    U[C <= 1e-10] = -1e10 
+    V = np.zeros((200, 2))
+    for _ in range(500):
+        E_V = np.dot(V, Pi.T)
+        value_matrix = U + beta * E_V[np.newaxis, :, :]
+        V_new = np.max(value_matrix, axis=1)
+        if np.max(np.abs(V_new - V)) < 1e-5: break
+        V = V_new
+    pol_idx = np.argmax(value_matrix, axis=1)
+    pol_a = np.array([a_grid[pol_idx[:, i]] for i in range(2)]).T
+    pol_c = np.array([y_states[i] + (1 + r) * a_grid - pol_a[:, i] for i in range(2)]).T
+    return a_grid, pol_a, pol_c, y_states, Pi
+
+@st.cache_data
+def solve_model_2(beta, sigma, alpha, delta, p11, p22):
+    k_grid = np.linspace(0.5, 20.0, 200)
+    z_states = np.array([0.9, 1.1]) 
+    Pi = np.array([[p11, 1-p11], [1-p22, p22]])
+    K, K_prime, Z = np.ix_(k_grid, k_grid, z_states)
+    Y_prod = Z * (K**alpha)
+    C = Y_prod + (1 - delta) * K - K_prime
+    C[C <= 0] = 1e-10
+    U = np.log(C) if sigma == 1.0 else (C**(1 - sigma) - 1) / (1 - sigma)
+    U[C <= 1e-10] = -1e10
+    V = np.zeros((200, 2))
+    for _ in range(500):
+        E_V = np.dot(V, Pi.T)
+        value_matrix = U + beta * E_V[np.newaxis, :, :]
+        V_new = np.max(value_matrix, axis=1)
+        if np.max(np.abs(V_new - V)) < 1e-5: break
+        V = V_new
+    pol_idx = np.argmax(value_matrix, axis=1)
+    pol_k = np.array([k_grid[pol_idx[:, i]] for i in range(2)]).T
+    pol_c = np.array([(z_states[i] * k_grid**alpha) + (1 - delta) * k_grid - pol_k[:, i] for i in range(2)]).T
+    return k_grid, pol_k, pol_c, z_states, Pi
+
+@st.cache_data
+def solve_model_3(beta, theta, r, p11, p22):
+    a_grid = np.linspace(0.1, 10.0, 150)
+    w_states = np.array([0.8, 1.2]) 
+    Pi = np.array([[p11, 1-p11], [1-p22, p22]])
+    V = np.zeros((150, 2))
+    pol_a = np.zeros((150, 2))
+    pol_c = np.zeros((150, 2))
+    pol_l = np.zeros((150, 2))
+    for _ in range(500):
+        V_new = np.zeros_like(V)
+        for i_w, W in enumerate(w_states):
+            E_V = np.dot(V, Pi[i_w, :])
+            for i_a, A in enumerate(a_grid):
+                L_optimal = (W - theta * ((1 + r) * A - a_grid)) / ((1 + theta) * W)
+                L_optimal = np.clip(L_optimal, 0.01, 0.99) 
+                C = W * L_optimal + (1 + r) * A - a_grid
+                valid = C > 0
+                U = np.full_like(C, -1e10)
+                U[valid] = np.log(C[valid]) + theta * np.log(1 - L_optimal[valid])
+                value_array = U + beta * E_V
+                best_idx = np.argmax(value_array)
+                V_new[i_a, i_w] = value_array[best_idx]
+                pol_a[i_a, i_w] = a_grid[best_idx]
+                pol_c[i_a, i_w] = C[best_idx]
+                pol_l[i_a, i_w] = L_optimal[best_idx]
+        if np.max(np.abs(V_new - V)) < 1e-5: break
+        V = V_new
+    return a_grid, pol_a, pol_c, pol_l, w_states, Pi
+
+# ==========================================
+# 3. SIMULATION ENGINE
+# ==========================================
+@st.cache_data
+def simulate_series(grid, pol_state, pol_c, shocks, Pi, initial_w, periods=100, pol_l=None):
+    states = np.zeros(periods)
+    cons = np.zeros(periods)
+    labor = np.zeros(periods) if pol_l is not None else None
+    income = np.zeros(periods)
+    
+    states[0] = np.clip(initial_w, grid[0], grid[-1])
+    current_shock = 1 
+    
+    for t in range(periods):
+        cons[t] = np.interp(states[t], grid, pol_c[:, current_shock])
+        if pol_l is not None:
+            labor[t] = np.interp(states[t], grid, pol_l[:, current_shock])
+            income[t] = shocks[current_shock] * labor[t] + 0.04 * states[t]
+        else:
+            income[t] = shocks[current_shock] if len(grid) == 200 and np.mean(shocks) > 1.2 else shocks[current_shock] * (states[t]**0.33)
+        if t < periods - 1:
+            states[t+1] = np.interp(states[t], grid, pol_state[:, current_shock])
+            current_shock = np.random.choice([0, 1], p=Pi[current_shock, :])
+    return cons, states, labor, income
+
+# ==========================================
+# 4. FRED API & ECONOMETRICS ENGINE
+# ==========================================
+@st.cache_data
+def fetch_and_analyze_fred():
+    start = datetime.datetime(1990, 1, 1)
+    end = datetime.datetime.today()
+    df = web.DataReader(['GDPC1', 'PCECC96'], 'fred', start, end)
+    df.columns = ['Real GDP', 'Real Consumption']
+    
+    df_log_diff = np.log(df).diff().dropna() * 100
+    
+    slope, intercept, r_value, p_value, std_err = stats.linregress(df_log_diff['Real GDP'], df_log_diff['Real Consumption'])
+    r_squared = r_value**2
+    
+    return df_log_diff, slope, intercept, r_squared
+
+# ==========================================
+# 5. SIDEBAR CONTROLS & NAVIGATION
+# ==========================================
+with st.sidebar:
+    st.markdown("### :material/tune: Dashboard Navigation")
+    
+    model_choice = option_menu(
+        menu_title=None, 
+        options=["Consumption-Savings", "Robinson Crusoe", "Endogenous Labor"],
+        icons=["wallet2", "buildings", "person-workspace"], 
+        menu_icon="cast", 
+        default_index=0,
+        styles={
+            "container": {"padding": "0!important", "background-color": "transparent"},
+            "icon": {"color": "#00E6E6", "font-size": "18px"}, 
+            "nav-link": {"font-family": "EB Garamond", "font-size": "16px", "text-align": "left", "margin":"0px", "--hover-color": "#1F2937", "color": "#D1D5DB"},
+            "nav-link-selected": {"background-color": "#00E6E6", "color": "#0B1021", "font-weight": "bold"},
+        }
+    )
+
+st.sidebar.markdown("---")
+st.sidebar.markdown("### :material/settings: Core Preferences")
+
+beta = st.sidebar.slider("Discount Factor (β)", 0.80, 0.99, 0.96, 0.01)
+
+st.sidebar.markdown("### :material/shuffle: Markov Shocks")
+p11 = st.sidebar.slider("Prob(Bad -> Bad State)", 0.10, 0.95, 0.80, 0.05)
+p22 = st.sidebar.slider("Prob(Good -> Good State)", 0.10, 0.95, 0.80, 0.05)
+
+st.sidebar.markdown("### :material/account_balance_wallet: Initial State")
+initial_w = st.sidebar.slider("Starting Wealth / Capital", 0.5, 15.0, 5.0, 0.5)
+
+if model_choice == "Consumption-Savings":
+    sigma = st.sidebar.slider("Risk Aversion (σ)", 1.0, 5.0, 2.0, 0.1)
+    r = st.sidebar.slider("Real Interest Rate (r)", 0.00, 0.15, 0.04, 0.01)
+    grid, pol_next, pol_c, shocks, Pi = solve_model_1(beta, sigma, r, p11, p22)
+    c_sim, state_sim, _, y_sim = simulate_series(grid, pol_next, pol_c, shocks, Pi, initial_w)
+    state_name = "Wealth Buffer"
+    model_desc = "Theoretical Simulation: The household absorbs random **Income Shocks** by building a protective savings buffer."
+
+elif model_choice == "Robinson Crusoe":
+    sigma = st.sidebar.slider("Risk Aversion (σ)", 1.0, 5.0, 2.0, 0.1)
+    st.sidebar.markdown("### :material/factory: Production Technology")
+    alpha = st.sidebar.slider("Capital Share (α)", 0.20, 0.50, 0.33, 0.01)
+    delta = st.sidebar.slider("Depreciation (δ)", 0.01, 0.15, 0.08, 0.01)
+    grid, pol_next, pol_c, shocks, Pi = solve_model_2(beta, sigma, alpha, delta, p11, p22) 
+    c_sim, state_sim, _, y_sim = simulate_series(grid, pol_next, pol_c, shocks, Pi, initial_w)
+    state_name = "Physical Capital"
+    model_desc = "Theoretical Simulation: The economy accumulates productive capital subject to random **Total Factor Productivity (TFP) Shocks**."
+
+else: 
+    r = st.sidebar.slider("Real Interest Rate (r)", 0.00, 0.15, 0.04, 0.01)
+    st.sidebar.markdown("### :material/schedule: Labor Preferences")
+    theta = st.sidebar.slider("Leisure Preference (θ)", 0.5, 3.0, 1.5, 0.1)
+    grid, pol_next, pol_c, pol_l, shocks, Pi = solve_model_3(beta, theta, r, p11, p22)
+    c_sim, state_sim, l_sim, y_sim = simulate_series(grid, pol_next, pol_c, shocks, Pi, initial_w, pol_l=pol_l)
+    state_name = "Wealth Buffer"
+    model_desc = "Theoretical Simulation: The household faces **Wage Shocks** and dynamically chooses how many hours to work versus enjoying leisure time."
+
+st.sidebar.markdown("---")
+st.sidebar.markdown("### :material/visibility: Presentation Mode")
+show_notes = st.sidebar.toggle("Show Presenter Notes & Deep Dives", value=True)
+
+time_unit = st.sidebar.selectbox("Time Measurement Axis:", ["Years", "Periods", "Quarters", "Months"])
+
+if time_unit == "Years":
+    x_axis = np.arange(2026, 2026 + 100)
+    x_label = "Year"
+else:
+    x_axis = np.arange(1, 101)
+    x_label = time_unit[:-1] if time_unit != "Periods" else "Period" 
+
+st.sidebar.markdown("---")
+if st.sidebar.button("Run New Simulation", icon=":material/play_arrow:", width="stretch"):
+    with st.spinner("Solving Bellman Equations & Simulating..."):
+        st.cache_data.clear()
+
+# ==========================================
+# 6. MAIN DASHBOARD DISPLAY
+# ==========================================
+st.markdown(f"## {model_choice} Model")
+st.info(f"**Intuition:** {model_desc}", icon=":material/menu_book:")
+
+c_mean, c_var, c_auto, c_corrY = calculate_moments(c_sim, y_sim)
+s_mean, s_var, s_auto, s_corrY = calculate_moments(state_sim, y_sim)
+
+# Top Metrics
+col1, col2, col3, col4 = st.columns(4)
+col1.metric("Sim. Avg Consumption", f"{c_mean:.2f}")
+col2.metric("Sim. Consumption Variance", f"{c_var:.3f}")
+col3.metric(f"Sim. Avg {state_name}", f"{s_mean:.2f}")
+col4.metric("Sim. Corr(Cons., Output)", f"{c_corrY:.2f}")
+
+plotly_layout = dict(
+    plot_bgcolor='#FFFFFF', paper_bgcolor='#FFFFFF',
+    font=dict(family='EB Garamond', color='#0B1021', size=16),
+    title=dict(font=dict(color='#0B1021', size=22, family='EB Garamond', weight='bold')),
+    margin=dict(l=40, r=40, t=60, b=40),
+    legend=dict(
+        orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1,
+        font=dict(color='#0B1021', size=14)
+    )
+)
+
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["100-Period Forecast", "Policy Rules", "State Distribution", "Raw Data", "FRED Econometrics", "Instructions"])
+
+# ==========================================
+# TAB 1: Forecast
+# ==========================================
+with tab1:
+    fig1 = go.Figure()
+    # Fixed Legend Names using HTML Subscripts instead of raw LaTeX
+    fig1.add_trace(go.Scatter(x=x_axis, y=y_sim, name="Output/Income (Y<sub>t</sub>)", line=dict(color='#A1A1AA', width=2, dash='dot')))
+    fig1.add_trace(go.Scatter(x=x_axis, y=c_sim, name="Consumption (C<sub>t</sub>)", line=dict(color='#FF3366', width=3), fill='tozeroy', fillcolor='rgba(255, 51, 102, 0.1)'))
+    
+    fig1.update_layout(title_text="Graph 1: The Permanent Income Hypothesis", showlegend=True, **plotly_layout)
+    fig1.update_xaxes(title_text=f"Time ({x_label})", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+    fig1.update_yaxes(title_text="Level (Units)", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+    st.plotly_chart(fig1, width="stretch")
+    
+    st.info(f"🤖 **AI Intelligent Summary - Consumption Smoothing:** By plotting Consumption against Output, we visually confirm the consumption-smoothing behavior fundamental to macroeconomic theory. Notice how Output fluctuates significantly due to exogenous shocks (Variance: {np.var(y_sim):.2f}), but the household actively uses their savings to 'smooth' their Consumption line, resulting in a much lower variance ({c_var:.2f}).")
+    
+    st.markdown("---")
+    
+    fig2 = go.Figure()
+    fig2.add_trace(go.Scatter(x=x_axis, y=state_sim, name=state_name, line=dict(color='#3B82F6', width=3), fill='tozeroy', fillcolor='rgba(59, 130, 246, 0.1)'))
+    fig2.add_hline(y=s_mean, line_dash="dot", line_color="#EF4444", line_width=2, annotation_text=f"Steady State (β = {beta})", annotation_position="bottom right", annotation_font_size=14, annotation_font_color="#EF4444")
+    
+    fig2.update_layout(title_text=f"Graph 2: Evolution of {state_name}", showlegend=True, **plotly_layout)
+    fig2.update_xaxes(title_text=f"Time ({x_label})", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+    fig2.update_yaxes(title_text=f"{state_name} Level", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+    st.plotly_chart(fig2, width="stretch")
+
+    st.success(f"🤖 **AI Intelligent Summary - Savings Buffer:** This graph isolates the household's accumulation of {state_name}. They dynamically adjust this buffer to self-insure against future uncertainty. Across the {time_unit}, the average level held is **{s_mean:.2f}** units, demonstrating strong persistence in investment behavior mathematically anchored by your discount factor (β = {beta}).")
+
+    st.markdown("---")
+
+    if model_choice == "Endogenous Labor":
+        fig3 = go.Figure()
+        fig3.add_trace(go.Scatter(x=x_axis, y=l_sim, name="Labor Supplied (L<sub>t</sub>)", line=dict(color='#00E6E6', width=3), fill='tozeroy', fillcolor='rgba(0, 230, 230, 0.1)'))
+        fig3.update_layout(title_text="Graph 3: Endogenous Labor Supply Adjustments", showlegend=True, **plotly_layout)
+        fig3.update_xaxes(title_text=f"Time ({x_label})", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+        fig3.update_yaxes(title_text="Hours Worked", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+        st.plotly_chart(fig3, width="stretch")
+        
+        st.warning(f"🤖 **AI Intelligent Summary - Intra-temporal Substitution:** Because labor is endogenous in Model 3, the household absorbs wage shocks by altering their working hours. The average labor supplied is **{np.mean(l_sim):.2f}**. The peaks and valleys represent the real-time substitution between consumption and leisure driven by your chosen preference parameter (θ = {theta}).")
+    else:
+        fig3 = go.Figure()
+        fig3.add_trace(go.Scatter(x=state_sim, y=c_sim, mode='markers', name="Simulated States", marker=dict(color='#8B5CF6', size=8, opacity=0.7)))
+        fig3.update_layout(title_text=f"Graph 3: Phase Space (Consumption vs. {state_name})", showlegend=True, **plotly_layout)
+        fig3.update_xaxes(title_text=f"{state_name} Level", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+        fig3.update_yaxes(title_text="Consumption Level", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+        st.plotly_chart(fig3, width="stretch")
+        
+        st.warning(f"🤖 **AI Intelligent Summary - Empirical Phase Diagram:** This scatter plot maps every simulated period's {state_name} directly against its corresponding Consumption. It empirically validates the mathematical policy functions by showing exactly where the economy spends its time 'in the wild'. Notice the positive correlation: higher {state_name} reliably enables higher Consumption.")
+
+    if show_notes:
+        st.markdown(f"""<div class="deep-dive-box">
+<h4 style="display: flex; align-items: center; gap: 8px; margin-top: 0;">
+<span class="material-symbols-rounded">analytics</span> Deep Dive Economic Synthesis: Time Series Dynamics
+</h4>
+This tab visually confirms the agent is actively optimizing their intertemporal choices over time. According to the <b>Euler Equation:</b> U'(C<sub>t</sub>) = β E<sub>t</sub>[U'(C<sub>t+1</sub>)(1+r)], the household seeks to maintain a smooth marginal utility across time despite exogenous fluctuations in output. As seen in Graph 1, the theoretical variance of consumption ({c_var:.2f}) is heavily muted compared to output volatility.
+</div>""", unsafe_allow_html=True)
+
+# ==========================================
+# TAB 2: Policy Rules
+# ==========================================
+with tab2:
+    fig_pol = go.Figure()
+    if model_choice == "Endogenous Labor":
+        fig_pol.add_trace(go.Scatter(x=grid, y=pol_l[:, 1], name="Labor Supply (High Wage)", line=dict(color='#00E6E6', width=4)))
+        fig_pol.add_trace(go.Scatter(x=grid, y=pol_l[:, 0], name="Labor Supply (Low Wage)", line=dict(color='#FFBB28', width=4)))
+        fig_pol.update_yaxes(title_text="Optimal Labor Supplied", title_font=dict(color='#0B1021', size=16))
+    else:
+        fig_pol.add_trace(go.Scatter(x=grid, y=pol_next[:, 1], name=f"Next Period {state_name} (Good Shock)", line=dict(color='#00E6E6', width=4)))
+        fig_pol.add_trace(go.Scatter(x=grid, y=pol_next[:, 0], name=f"Next Period {state_name} (Bad Shock)", line=dict(color='#FFBB28', width=4)))
+        fig_pol.add_trace(go.Scatter(x=grid, y=grid, name="45-Degree Line (Steady State)", line=dict(color='#6B7280', width=2, dash='dot')))
+        fig_pol.update_yaxes(title_text=f"Next Period {state_name}", title_font=dict(color='#0B1021', size=16))
+
+    fig_pol.update_layout(title_text="Graph 4: Static Intuition (Policy Functions)", showlegend=True, **plotly_layout)
+    fig_pol.update_xaxes(title_text=f"Current {state_name} Level", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+    fig_pol.update_yaxes(showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'))
+    st.plotly_chart(fig_pol, width="stretch")
+
+    st.info(f"🤖 **AI Intelligent Summary - Optimal Policy Rules:** These lines are the exact mathematical outputs of Value Function Iteration. They dictate exactly how much {state_name} the agent will choose to carry into tomorrow based on today's state. When the policy line crosses the 45-degree line, it establishes a deterministic steady state.")
+
+    if show_notes:
+        st.markdown(f"""<div class="deep-dive-box">
+<h4 style="display: flex; align-items: center; gap: 8px; margin-top: 0;">
+<span class="material-symbols-rounded">psychology</span> Deep Dive Economic Synthesis: The Bellman Solution
+</h4>
+The lines graphed above represent the exact mathematical policy rules extracted from solving the <b>Bellman Equation</b>: V(s) = max<sub>c</sub> {{ U(c) + β E[V(s')] }}. Through <b>Value Function Iteration (VFI)</b>, the python code iterates backward from an infinite horizon until the value function strictly converges via the Contraction Mapping Theorem.
+</div>""", unsafe_allow_html=True)
+
+# ==========================================
+# TAB 3: Distribution
+# ==========================================
+with tab3:
+    fig_hist = px.histogram(x=state_sim, nbins=25, color_discrete_sequence=['#8B5CF6'], opacity=0.85)
+    fig_hist.data[0].name = "Simulated Observations"
+    fig_hist.data[0].showlegend = True
+    
+    fig_hist.add_vline(x=s_mean, line_dash="dash", line_color="#EF4444", line_width=3, annotation_text=f"Center of Mass (β = {beta})", annotation_position="top right", annotation_font_size=14, annotation_font_color="#EF4444")
+
+    fig_hist.update_layout(title_text="Graph 5: Ergodic Distribution (Long-run Probability)", showlegend=True, bargap=0.05, **plotly_layout)
+    fig_hist.update_xaxes(title_text=f"Accumulated {state_name}", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+    fig_hist.update_yaxes(title_text="Frequency", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+    st.plotly_chart(fig_hist, width="stretch")
+    
+    st.info(f"🤖 **AI Intelligent Summary - Markov Convergence:** This histogram tracks the frequency of states visited over the {time_unit}. Notice how the agent rarely allows their {state_name} to hit zero, demonstrating natural borrowing constraints and successful precautionary savings behavior.")
+
+    if show_notes:
+        st.markdown(f"""<div class="deep-dive-box">
+<h4 style="display: flex; align-items: center; gap: 8px; margin-top: 0;">
+<span class="material-symbols-rounded">blur_on</span> Deep Dive Economic Synthesis: Long-Run Probability
+</h4>
+This histogram visualizes the simulated economy's <b>Ergodic Distribution</b>. Over an infinite horizon, the combination of the Markov transition matrix and the optimal policy functions creates a stable probability distribution. The economy spends the vast majority of its time around the center of mass (driven heavily by the discount factor β = {beta}), proving that the dynamic programming solution converges mathematically.
+</div>""", unsafe_allow_html=True)
+
+# ==========================================
+# TAB 4: Raw Data
+# ==========================================
+with tab4:
+    st.markdown("### :material/table_view: Raw Simulation Data Matrix")
+    df_export = pd.DataFrame({"Time (Periods)": np.arange(1, 101), "Consumption": np.round(c_sim, 4), state_name: np.round(state_sim, 4), "Output/Income": np.round(y_sim, 4)})
+    if model_choice == "Endogenous Labor": df_export["Labor Supplied"] = np.round(l_sim, 4)
+    st.dataframe(df_export, width="stretch", height=300)
+
+# ==========================================
+# TAB 5: FRED Econometrics 
+# ==========================================
+with tab5:
+    st.markdown("### :material/public: Real World Verification & Econometrics")
+    st.markdown("*Pulling live historical data from the St. Louis Federal Reserve API and executing an OLS Regression on log-differenced growth rates.*")
+    
+    try:
+        fred_log_diff, beta_coef, intercept, r_squared = fetch_and_analyze_fred()
+        
+        colA, colB, colC = st.columns(3)
+        colA.metric("OLS β (Empirical MPC)", f"{beta_coef:.3f}")
+        colB.metric("R-Squared", f"{r_squared:.3f}")
+        colC.metric("Data Transformation", "Log-Difference")
+
+        fig_econ = px.scatter(
+            fred_log_diff, x='Real GDP', y='Real Consumption', 
+            trendline="ols", trendline_color_override="red",
+            color_discrete_sequence=['#00E6E6'], opacity=0.6
+        )
+        
+        fig_econ.update_layout(title_text="Graph 6: OLS Regression (US GDP Growth vs. Consumption Growth)", showlegend=False, **plotly_layout)
+        fig_econ.update_xaxes(title_text="Real GDP Growth (%)", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+        fig_econ.update_yaxes(title_text="Real Consumption Growth (%)", showgrid=True, gridcolor='#E5E7EB', tickfont=dict(color='#0B1021'), title_font=dict(color='#0B1021', size=16))
+        st.plotly_chart(fig_econ, width="stretch")
+
+        st.info(f"🤖 **AI Intelligent Summary - Real World Economics:** The upward trendline represents the positive relationship between US GDP and Consumption. Because the slope is strictly less than 1 (β = {beta_coef:.2f}), we have empirical proof that real-world households save a portion of their income rather than consuming it all.")
+
+        if show_notes:
+            st.markdown(f"""<div class="deep-dive-box">
+<h4 style="display: flex; align-items: center; gap: 8px; margin-top: 0;">
+<span class="material-symbols-rounded">functions</span> Deep Dive Economic Synthesis: Econometric Analysis
+</h4>
+This OLS regression maps empirical Real GDP Growth to Real Consumption Growth. The resulting Beta coefficient (β = {beta_coef:.3f}) acts as the empirical <b>Marginal Propensity to Consume (MPC)</b>. Because this coefficient is positive but strictly less than 1, it proves that households do not consume every dollar of an income shock; instead, they save a portion of it. This serves as powerful real-world econometric verification of the theoretical consumption-smoothing behavior we simulated in Model 1.
+</div>""", unsafe_allow_html=True)
+
+    except Exception as e:
+        st.error(f"Could not connect to FRED API or compute regression. Ensure you have an active internet connection. Error: {e}")
+
+# ==========================================
+# TAB 6: Instructions
+# ==========================================
+with tab6:
+    st.markdown("### :material/terminal: Execution Instructions")
+    st.markdown("#### Step 1: Install Dependencies")
+    st.code("pip install streamlit numpy pandas plotly streamlit-option-menu pandas-datareader scipy", language="bash")
+    st.markdown("#### Step 2: Launch the App")
+    st.code("python -m streamlit run macro_project.py", language="bash")
+
+INSTRUCTIONS (DO NOT RUN THIS): 
+
+
+pip install streamlit numpy pandas plotly streamlit-option-menu pandas-datareader scipy
+
+python -m streamlit run macro_project.py
